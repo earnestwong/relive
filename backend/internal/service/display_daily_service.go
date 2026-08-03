@@ -57,10 +57,17 @@ func (s *displayService) GenerateDailyBatch(date time.Time, force bool) (*model.
 
 	items := make([]*model.DailyDisplayItem, 0, len(photos))
 	assetsBySequence := make(map[int][]*model.DailyDisplayAsset, len(photos))
+	displayedPhotos := make([]*model.Photo, 0, len(photos))
 	activeProfiles := util.ActiveEmbeddedRenderProfiles()
 
-	for idx, photo := range photos {
-		sequence := idx + 1
+	for _, photo := range photos {
+		// 检查照片文件是否存在，跳过缺失文件的照片
+		if _, err := os.Stat(photo.FilePath); err != nil {
+			logger.Warnf("Photo %d file not found: %s, skipping", photo.ID, photo.FilePath)
+			continue
+		}
+
+		sequence := len(items) + 1
 		previewRelPath := filepath.Join(batchDate, "preview", fmt.Sprintf("%03d.jpg", sequence))
 		previewAbsPath := filepath.Join(tempRoot, "preview", fmt.Sprintf("%03d.jpg", sequence))
 		title, subtitle := buildDisplayText(photo)
@@ -68,10 +75,12 @@ func (s *displayService) GenerateDailyBatch(date time.Time, force bool) (*model.
 		// 全彩图：使用自适应 canvas（1024×768 或 768×1024）
 		adaptiveCanvas, err := util.BuildDisplayCanvasAdaptive(photo.FilePath, title, subtitle, photo.ManualRotation)
 		if err != nil {
-			return nil, fmt.Errorf("build adaptive canvas for photo %d: %w", photo.ID, err)
+			logger.Warnf("Build adaptive canvas failed for photo %d: %v, skipping", photo.ID, err)
+			continue
 		}
 		if err := util.SaveDisplayPreview(adaptiveCanvas, previewAbsPath); err != nil {
-			return nil, fmt.Errorf("save preview for photo %d: %w", photo.ID, err)
+			logger.Warnf("Save preview failed for photo %d: %v, skipping", photo.ID, err)
+			continue
 		}
 
 		// 记录预览图尺寸
@@ -81,7 +90,8 @@ func (s *displayService) GenerateDailyBatch(date time.Time, force bool) (*model.
 		// 墨水屏：使用固定 480×800 canvas（保持原有逻辑）
 		einkCanvas, err := util.BuildDisplayCanvasWithRotation(photo.FilePath, 480, 800, title, subtitle, photo.ManualRotation)
 		if err != nil {
-			return nil, fmt.Errorf("build eink canvas for photo %d: %w", photo.ID, err)
+			logger.Warnf("Build eink canvas failed for photo %d: %v, skipping", photo.ID, err)
+			continue
 		}
 
 		item := &model.DailyDisplayItem{
@@ -94,6 +104,7 @@ func (s *displayService) GenerateDailyBatch(date time.Time, force bool) (*model.
 			CurationChannel: photo.CurationChannel,
 		}
 		items = append(items, item)
+		displayedPhotos = append(displayedPhotos, photo)
 
 		sequenceAssets := make([]*model.DailyDisplayAsset, 0, len(activeProfiles))
 		for _, profile := range activeProfiles {
@@ -118,6 +129,10 @@ func (s *displayService) GenerateDailyBatch(date time.Time, force bool) (*model.
 			})
 		}
 		assetsBySequence[sequence] = sequenceAssets
+	}
+
+	if len(items) == 0 {
+		return nil, fmt.Errorf("no displayable photos available for %s (all selected photos have missing or unreadable files)", batchDate)
 	}
 
 	now := time.Now().UTC()
@@ -189,10 +204,10 @@ func (s *displayService) GenerateDailyBatch(date time.Time, force bool) (*model.
 	logger.Infof("Generated daily display batch for %s with %d items", batchDate, len(items))
 
 	// 更新事件展示计数（所有算法都会触发）
-	s.updateEventDisplayCounts(photos)
+	s.updateEventDisplayCounts(displayedPhotos)
 
 	// 批量写入 DisplayRecord（正式每日选图记录，供 AvoidRepeatDays 排除）
-	s.recordBatchDisplayHistory(photos, time.Now())
+	s.recordBatchDisplayHistory(displayedPhotos, time.Now())
 
 	return saved, nil
 }
