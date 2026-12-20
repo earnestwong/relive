@@ -371,7 +371,7 @@ func (p *QwenProvider) parseCaptionResponse(response string) (string, error) {
 			var data struct {
 				Caption string `json:"caption"`
 			}
-			if err := json.Unmarshal([]byte(jsonStr), &data); err == nil && data.Caption != "" {
+			if err := unmarshalJSONLenient(jsonStr, &data); err == nil && data.Caption != "" {
 				caption = data.Caption
 			}
 		}
@@ -633,7 +633,7 @@ func (p *QwenProvider) parseBatchResponse(response string, expectedCount int) ([
 		Reason       string  `json:"reason"`
 	}
 
-	if err := json.Unmarshal([]byte(jsonStr), &dataArray); err != nil {
+	if err := unmarshalJSONLenient(jsonStr, &dataArray); err != nil {
 		// 尝试解析为单个对象（兼容旧格式）
 		var singleData struct {
 			Description  string  `json:"description"`
@@ -643,7 +643,7 @@ func (p *QwenProvider) parseBatchResponse(response string, expectedCount int) ([
 			BeautyScore  float64 `json:"beauty_score"`
 			Reason       string  `json:"reason"`
 		}
-		if err := json.Unmarshal([]byte(jsonStr), &singleData); err != nil {
+		if err := unmarshalJSONLenient(jsonStr, &singleData); err != nil {
 			return nil, fmt.Errorf("unmarshal json: %w", err)
 		}
 		// 包装成数组
@@ -708,7 +708,7 @@ func (p *QwenProvider) parseResponse(response string) (*AnalyzeResult, error) {
 		Reason       string  `json:"reason"`
 	}
 
-	if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
+	if err := unmarshalJSONLenient(jsonStr, &data); err != nil {
 		return nil, fmt.Errorf("unmarshal json: %w", err)
 	}
 

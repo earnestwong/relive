@@ -201,18 +201,26 @@ func (p *VLLMProvider) BatchCost() float64 {
 	return 0.0
 }
 
-// Analyze 分析照片
-func (p *VLLMProvider) Analyze(request *AnalyzeRequest) (*AnalyzeResult, error) {
-	startTime := time.Now()
+// vllmChatResponse VLLM（OpenAI 兼容）对话补全响应
+type vllmChatResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Model string `json:"model"`
+	Usage struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
+}
 
-	// 构建 prompt
-	prompt := p.buildPrompt(request)
+// jsonRetryInstruction 解析失败后重试时追加的强约束提示
+const jsonRetryInstruction = "\n\n严格要求：只输出一段合法的 JSON 对象，不要使用 markdown 代码块，不要在最后一个字段后面添加逗号，结尾必须紧跟 }，不要输出任何多余内容。"
 
-	// 将图片转换为 base64 data URL
-	imageBase64 := base64.StdEncoding.EncodeToString(request.ImageData)
-	imageURL := fmt.Sprintf("data:image/jpeg;base64,%s", imageBase64)
-
-	// 构建 OpenAI 兼容的请求
+// chatCompletion 调用 VLLM 的 OpenAI 兼容对话补全接口
+func (p *VLLMProvider) chatCompletion(prompt, imageURL string) (*vllmChatResponse, error) {
 	reqBody := map[string]interface{}{
 		"model": p.config.Model,
 		"messages": []map[string]interface{}{
@@ -266,39 +274,64 @@ func (p *VLLMProvider) Analyze(request *AnalyzeRequest) (*AnalyzeResult, error) 
 		return nil, fmt.Errorf("vllm api error: %s, body: %s", resp.Status, string(body))
 	}
 
-	// 解析响应
-	var vllmResp struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Model string `json:"model"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-			TotalTokens      int `json:"total_tokens"`
-		} `json:"usage"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&vllmResp); err != nil {
+	var out vllmChatResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
-
-	if len(vllmResp.Choices) == 0 {
+	if len(out.Choices) == 0 {
 		return nil, fmt.Errorf("no choices in response")
 	}
 
-	// 解析 AI 响应
-	result, err := p.parseResponse(vllmResp.Choices[0].Message.Content)
+	return &out, nil
+}
+
+// Analyze 分析照片
+func (p *VLLMProvider) Analyze(request *AnalyzeRequest) (*AnalyzeResult, error) {
+	startTime := time.Now()
+
+	// 构建 prompt
+	prompt := p.buildPrompt(request)
+
+	// 将图片转换为 base64 data URL
+	imageBase64 := base64.StdEncoding.EncodeToString(request.ImageData)
+	imageURL := fmt.Sprintf("data:image/jpeg;base64,%s", imageBase64)
+
+	vllmResp, err := p.chatCompletion(prompt, imageURL)
 	if err != nil {
-		// 记录完整的响应内容以便调试
+		return nil, err
+	}
+
+	// 解析 AI 响应
+	result, parseErr := p.parseResponse(vllmResp.Choices[0].Message.Content)
+	if parseErr != nil {
 		content := vllmResp.Choices[0].Message.Content
 		if len(content) > 1000 {
 			content = content[:1000] + "... (truncated)"
 		}
-		logger.Warnf("VLLM parse response failed: %v. Content: %s", err, content)
-		return nil, fmt.Errorf("parse response: %w", err)
+		logger.Warnf("VLLM parse response failed: %v. Content: %s", parseErr, content)
+
+		// 大模型偶发的 JSON 标点错误（尾随逗号、畸形结尾）通过重试一次兜底
+		retryResp, retryErr := p.chatCompletion(prompt+jsonRetryInstruction, imageURL)
+		if retryErr == nil {
+			var retryParseErr error
+			result, retryParseErr = p.parseResponse(retryResp.Choices[0].Message.Content)
+			if retryParseErr == nil {
+				logger.Infof("VLLM analysis recovered after JSON retry")
+				vllmResp = retryResp
+			} else {
+				retryContent := retryResp.Choices[0].Message.Content
+				if len(retryContent) > 1000 {
+					retryContent = retryContent[:1000] + "... (truncated)"
+				}
+				logger.Warnf("VLLM retry parse reply failed: %v. Content: %s", retryParseErr, retryContent)
+			}
+		} else {
+			logger.Warnf("VLLM retry request failed: %v", retryErr)
+		}
+
+		if result == nil {
+			return nil, fmt.Errorf("parse response: %w", parseErr)
+		}
 	}
 
 	// 填充元数据
@@ -474,7 +507,7 @@ func (p *VLLMProvider) parseResponse(response string) (*AnalyzeResult, error) {
 		Reason       string  `json:"reason"`
 	}
 
-	if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
+	if err := unmarshalJSONLenient(jsonStr, &data); err != nil {
 		// 记录原始 JSON 和错误
 		logger.Warnf("Failed to unmarshal JSON: %v. JSON content: %s", err, jsonStr)
 		return nil, fmt.Errorf("unmarshal json: %w", err)

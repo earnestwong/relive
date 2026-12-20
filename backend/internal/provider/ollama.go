@@ -313,7 +313,7 @@ func (p *OllamaProvider) parseResponse(response string) (*AnalyzeResult, error) 
 		Reason       string  `json:"reason"`
 	}
 
-	if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
+	if err := unmarshalJSONLenient(jsonStr, &data); err != nil {
 		return nil, fmt.Errorf("unmarshal json: %w", err)
 	}
 
